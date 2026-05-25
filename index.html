@@ -1,0 +1,697 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>液体水晶 | WebGL1 波纹折射</title>
+  <style>
+    body {
+      margin: 0;
+      overflow: hidden;
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      touch-action: manipulation;
+      background-color: #000;
+    }
+    #canvas {
+      display: block;
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+    }
+    .ui-panel {
+      position: absolute;
+      bottom: 30px;
+      left: 0;
+      right: 0;
+      display: flex;
+      justify-content: center;
+      gap: 20px;
+      padding: 0 20px;
+      pointer-events: none;
+      z-index: 10;
+    }
+    .mode-btn {
+      pointer-events: auto;
+      padding: 14px 32px;
+      border-radius: 40px;
+      border: none;
+      background: rgba(20, 20, 30, 0.7);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      color: rgba(255, 255, 255, 0.9);
+      font-weight: 600;
+      font-size: 18px;
+      letter-spacing: 1px;
+      box-shadow: 0 8px 20px rgba(0,0,0,0.4);
+      transition: all 0.25s ease;
+      border: 1px solid rgba(255,255,255,0.15);
+      cursor: pointer;
+    }
+    .mode-btn.active {
+      background: rgba(255, 255, 255, 0.25);
+      border-color: rgba(255,255,255,0.6);
+      box-shadow: 0 0 25px rgba(180, 200, 255, 0.7);
+      color: white;
+      transform: scale(1.02);
+    }
+    .camera-btn {
+      position: absolute;
+      top: 30px;
+      right: 30px;
+      pointer-events: auto;
+      width: 50px;
+      height: 50px;
+      border-radius: 30px;
+      background: rgba(20, 20, 30, 0.7);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(255,255,255,0.2);
+      color: white;
+      font-size: 24px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      box-shadow: 0 8px 20px rgba(0,0,0,0.4);
+      z-index: 10;
+      transition: background 0.2s;
+    }
+    .error-log {
+      position: absolute;
+      top: 100px;
+      left: 20px;
+      right: 20px;
+      background: rgba(180, 0, 0, 0.8);
+      color: white;
+      padding: 15px;
+      border-radius: 12px;
+      font-size: 14px;
+      backdrop-filter: blur(8px);
+      max-height: 150px;
+      overflow-y: auto;
+      display: none;
+      z-index: 20;
+      white-space: pre-wrap;
+      border: 1px solid rgba(255,100,100,0.5);
+    }
+    @media (max-width: 600px) {
+      .mode-btn {
+        padding: 12px 22px;
+        font-size: 16px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+  <div id="errorLog" class="error-log"></div>
+  
+  <div class="camera-btn" id="cameraToggle">📷</div>
+  
+  <div class="ui-panel">
+    <button id="btnLiquid" class="mode-btn active">💧 LIQUID</button>
+    <button id="btnCrystal" class="mode-btn">💎 CRYSTAL</button>
+  </div>
+
+  <!-- MediaPipe Hands CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/hands.js" crossorigin="anonymous"></script>
+  
+  <script type="x-shader/x-vertex" id="quadVertexShader">
+    attribute vec2 a_position;
+    attribute vec2 a_texCoord;
+    varying vec2 v_uv;
+    void main() {
+      gl_Position = vec4(a_position, 0.0, 1.0);
+      v_uv = a_texCoord;
+    }
+  </script>
+  
+  <script type="x-shader/x-fragment" id="wavePropagateShader">
+    precision highp float;
+    varying vec2 v_uv;
+    uniform sampler2D u_prevWave;
+    uniform sampler2D u_currWave;
+    uniform vec2 u_resolution;
+    uniform float u_dt;
+    uniform float u_attenuationNonlinear;
+    uniform float u_waveSpeed;
+
+    void main() {
+      vec2 texelSize = 1.0 / u_resolution;
+      // 9-tap 各向同性采样
+      vec2 offsets[9];
+      offsets[0] = vec2(0.0, 0.0);
+      offsets[1] = vec2(1.0, 0.0);
+      offsets[2] = vec2(-1.0, 0.0);
+      offsets[3] = vec2(0.0, 1.0);
+      offsets[4] = vec2(0.0, -1.0);
+      offsets[5] = vec2(1.0, 1.0);
+      offsets[6] = vec2(-1.0, -1.0);
+      offsets[7] = vec2(1.0, -1.0);
+      offsets[8] = vec2(-1.0, 1.0);
+      
+      float weight[9];
+      weight[0] = 0.25;
+      weight[1] = 0.125;
+      weight[2] = 0.125;
+      weight[3] = 0.125;
+      weight[4] = 0.125;
+      weight[5] = 0.0625;
+      weight[6] = 0.0625;
+      weight[7] = 0.0625;
+      weight[8] = 0.0625;
+      
+      float laplacian = 0.0;
+      for (int i = 0; i < 9; i++) {
+        vec2 uv = v_uv + offsets[i] * texelSize;
+        float h = texture2D(u_currWave, uv).r;
+        laplacian += weight[i] * h;
+      }
+      laplacian -= texture2D(u_currWave, v_uv).r;
+      
+      float prev = texture2D(u_prevWave, v_uv).r;
+      float curr = texture2D(u_currWave, v_uv).r;
+      
+      float speedFactor = u_waveSpeed * u_waveSpeed;
+      float newVal = 2.0 * curr - prev + speedFactor * laplacian;
+      
+      // 非线性衰减：小振幅衰减快，大振幅衰减慢
+      float absVal = abs(curr);
+      float nonlinearFactor = 1.0 / (1.0 + absVal * 4.0);
+      float attenuation = mix(0.98, 0.999, nonlinearFactor);
+      newVal *= attenuation;
+      
+      // 额外阻尼避免爆炸
+      newVal *= 0.999;
+      
+      gl_FragColor = vec4(newVal, 0.0, 0.0, 1.0);
+    }
+  </script>
+
+  <script type="x-shader/x-fragment" id="renderShader">
+    precision highp float;
+    varying vec2 v_uv;
+    uniform sampler2D u_cameraTexture;
+    uniform sampler2D u_waveHeight;
+    uniform vec2 u_resolution;
+    uniform float u_mode; // 0.0 liquid, 1.0 crystal
+    uniform float u_time;
+    
+    void main() {
+      vec2 texelSize = 1.0 / u_resolution;
+      
+      // 采样高度并计算梯度
+      float h0 = texture2D(u_waveHeight, v_uv).r;
+      float hx1 = texture2D(u_waveHeight, v_uv + vec2(texelSize.x, 0.0)).r;
+      float hx2 = texture2D(u_waveHeight, v_uv - vec2(texelSize.x, 0.0)).r;
+      float hy1 = texture2D(u_waveHeight, v_uv + vec2(0.0, texelSize.y)).r;
+      float hy2 = texture2D(u_waveHeight, v_uv - vec2(0.0, texelSize.y)).r;
+      
+      // 梯度 (不归一化)
+      vec2 grad = vec2(hx1 - hx2, hy1 - hy2) * 0.5;
+      
+      // 拉普拉斯曲率
+      float laplacian = (hx1 + hx2 + hy1 + hy2 - 4.0 * h0);
+      
+      // 模式混合参数
+      float liquidFactor = step(0.5, 1.0 - u_mode);
+      float crystalFactor = step(0.5, u_mode);
+      
+      // 折射偏移量 (液体更柔和，水晶更锐利)
+      float refractStrength = mix(0.03, 0.07, crystalFactor);
+      float lensStrength = mix(0.015, 0.04, crystalFactor);
+      
+      // 透镜效应：加入拉普拉斯项
+      vec2 offset = grad * refractStrength + laplacian * grad * lensStrength;
+      
+      // 色散：RGB 不同偏移量
+      float dispersion = mix(0.35, 0.7, crystalFactor);
+      vec2 offsetR = offset * (1.0 - dispersion * 0.15);
+      vec2 offsetG = offset;
+      vec2 offsetB = offset * (1.0 + dispersion * 0.2);
+      
+      vec2 uvR = v_uv + offsetR;
+      vec2 uvG = v_uv + offsetG;
+      vec2 uvB = v_uv + offsetB;
+      
+      vec3 baseColor;
+      baseColor.r = texture2D(u_cameraTexture, uvR).r;
+      baseColor.g = texture2D(u_cameraTexture, uvG).g;
+      baseColor.b = texture2D(u_cameraTexture, uvB).b;
+      
+      // 波深明暗：波峰暖亮，波谷冷暗
+      float heightNorm = h0 * 3.0;
+      vec3 warmTint = vec3(1.15, 0.95, 0.7);
+      vec3 coolTint = vec3(0.7, 0.85, 1.2);
+      float heightMix = smoothstep(-0.15, 0.15, heightNorm);
+      vec3 depthColor = mix(coolTint, warmTint, heightMix);
+      baseColor *= depthColor;
+      
+      // Fresnel 反射 (Schlick 近似)
+      vec2 screenUV = v_uv * 2.0 - 1.0;
+      float distToEdge = max(abs(screenUV.x), abs(screenUV.y));
+      float fresnel = pow(distToEdge, 2.5);
+      fresnel = mix(0.08, 0.45, fresnel);
+      
+      vec3 reflectColor = mix(vec3(0.85, 0.9, 1.0), vec3(0.95, 0.97, 1.0), crystalFactor);
+      baseColor = mix(baseColor, reflectColor, fresnel * (0.7 + crystalFactor * 0.3));
+      
+      // 双瓣高光：锐利高光 + 宽广光泽
+      float specSharp = pow(max(0.0, 1.0 - abs(laplacian * 8.0)), 32.0);
+      float specBroad = pow(max(0.0, 1.0 - abs(laplacian * 2.5)), 6.0);
+      float specIntensity = mix(0.4, 0.9, crystalFactor);
+      vec3 specColor = mix(vec3(1.0, 0.95, 0.8), vec3(0.9, 0.95, 1.0), crystalFactor);
+      baseColor += specColor * (specSharp * 0.7 + specBroad * 0.3) * specIntensity;
+      
+      gl_FragColor = vec4(baseColor, 1.0);
+    }
+  </script>
+
+  <script>
+    (function() {
+      // --- DOM 元素 ---
+      const canvas = document.getElementById('canvas');
+      const errorLog = document.getElementById('errorLog');
+      const btnLiquid = document.getElementById('btnLiquid');
+      const btnCrystal = document.getElementById('btnCrystal');
+      const cameraToggle = document.getElementById('cameraToggle');
+      
+      let currentMode = 0.0; // 0 liquid, 1 crystal
+      let facingMode = 'user'; // 前摄 user, 环境 environment
+      
+      // --- WebGL 上下文 ---
+      const gl = canvas.getContext('webgl', { 
+        antialias: false, 
+        alpha: false,
+        preserveDrawingBuffer: false 
+      });
+      
+      if (!gl) {
+        showError('WebGL1 不可用');
+        return;
+      }
+      
+      // 检查必要扩展
+      if (!gl.getExtension('OES_texture_float')) {
+        showError('需要 OES_texture_float 扩展');
+        return;
+      }
+      
+      // --- 着色器编译辅助 ---
+      function createShader(type, source) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+          const info = gl.getShaderInfoLog(shader);
+          gl.deleteShader(shader);
+          throw new Error(info);
+        }
+        return shader;
+      }
+      
+      function createProgram(vertSrc, fragSrc) {
+        const vert = createShader(gl.VERTEX_SHADER, vertSrc);
+        const frag = createShader(gl.FRAGMENT_SHADER, fragSrc);
+        const program = gl.createProgram();
+        gl.attachShader(program, vert);
+        gl.attachShader(program, frag);
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+          const info = gl.getProgramInfoLog(program);
+          gl.deleteProgram(program);
+          throw new Error(info);
+        }
+        return program;
+      }
+      
+      function showError(msg) {
+        errorLog.style.display = 'block';
+        errorLog.textContent = '❌ 着色器错误: ' + msg;
+        console.error(msg);
+      }
+      
+      // --- 编译所有程序 ---
+      let quadProgram, waveProgram, renderProgram;
+      try {
+        const quadVert = document.getElementById('quadVertexShader').textContent;
+        quadProgram = createProgram(quadVert, 
+          "precision highp float; varying vec2 v_uv; void main() { gl_FragColor = vec4(1.0); }");
+        
+        waveProgram = createProgram(quadVert, document.getElementById('wavePropagateShader').textContent);
+        renderProgram = createProgram(quadVert, document.getElementById('renderShader').textContent);
+      } catch (e) {
+        showError(e.message);
+        return;
+      }
+      
+      // --- 几何体设置 ---
+      const quadVertices = new Float32Array([
+        -1, -1, 0, 0,
+         1, -1, 1, 0,
+        -1,  1, 0, 1,
+         1,  1, 1, 1,
+      ]);
+      const quadBuffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
+      gl.bufferData(gl.ARRAY_BUFFER, quadVertices, gl.STATIC_DRAW);
+      
+      function setQuadAttributes(program) {
+        const posLoc = gl.getAttribLocation(program, 'a_position');
+        const texLoc = gl.getAttribLocation(program, 'a_texCoord');
+        gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
+        gl.enableVertexAttribArray(posLoc);
+        gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 16, 0);
+        gl.enableVertexAttribArray(texLoc);
+        gl.vertexAttribPointer(texLoc, 2, gl.FLOAT, false, 16, 8);
+      }
+      
+      // --- FBO 和纹理管理 ---
+      let width, height;
+      let cameraTexture;
+      let waveTexA, waveTexB, waveFboA, waveFboB;
+      let renderFbo, renderTexture;
+      
+      function resizeCanvas() {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        width = Math.floor(window.innerWidth * dpr);
+        height = Math.floor(window.innerHeight * dpr);
+        canvas.width = width;
+        canvas.height = height;
+        gl.viewport(0, 0, width, height);
+      }
+      
+      function createTexture(w, h, filtering = gl.LINEAR) {
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filtering);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filtering);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        return tex;
+      }
+      
+      function createFloatTexture(w, h) {
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.FLOAT, null);
+        return tex;
+      }
+      
+      function setupFBOs() {
+        if (waveTexA) gl.deleteTexture(waveTexA);
+        if (waveTexB) gl.deleteTexture(waveTexB);
+        if (waveFboA) gl.deleteFramebuffer(waveFboA);
+        if (waveFboB) gl.deleteFramebuffer(waveFboB);
+        if (renderTexture) gl.deleteTexture(renderTexture);
+        if (renderFbo) gl.deleteFramebuffer(renderFbo);
+        
+        waveTexA = createFloatTexture(width, height);
+        waveTexB = createFloatTexture(width, height);
+        
+        waveFboA = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, waveFboA);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, waveTexA, 0);
+        
+        waveFboB = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, waveFboB);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, waveTexB, 0);
+        
+        renderTexture = createTexture(width, height);
+        renderFbo = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, renderFbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, renderTexture, 0);
+        
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      }
+      
+      // --- 摄像头处理 ---
+      let videoElement = document.createElement('video');
+      videoElement.setAttribute('playsinline', '');
+      videoElement.setAttribute('autoplay', '');
+      
+      async function setupCamera() {
+        if (window.cameraStream) {
+          window.cameraStream.getTracks().forEach(track => track.stop());
+        }
+        const constraints = {
+          video: {
+            facingMode: facingMode,
+            width: { ideal: 640 },
+            height: { ideal: 480 }
+          }
+        };
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia(constraints);
+          videoElement.srcObject = stream;
+          window.cameraStream = stream;
+          await videoElement.play();
+          if (!cameraTexture) {
+            cameraTexture = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          }
+        } catch (err) {
+          showError('摄像头错误: ' + err.message);
+        }
+      }
+      
+      function updateCameraTexture() {
+        if (!videoElement.readyState || videoElement.readyState < 2) return;
+        gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, videoElement);
+      }
+      
+      // --- MediaPipe Hands 集成 ---
+      let handsInstance = null;
+      let fingertipPoints = [];
+      
+      async function initMediaPipe() {
+        try {
+          const Hands = window.Hands;
+          handsInstance = new Hands({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/${file}`
+          });
+          
+          handsInstance.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.5
+          });
+          
+          handsInstance.onResults(onHandResults);
+          
+          const processFrame = async () => {
+            if (videoElement.readyState >= 2) {
+              await handsInstance.send({ image: videoElement });
+            }
+            requestAnimationFrame(processFrame);
+          };
+          processFrame();
+        } catch (e) {
+          console.warn('MediaPipe 初始化失败:', e);
+        }
+      }
+      
+      function onHandResults(results) {
+        const points = [];
+        if (results.multiHandLandmarks) {
+          for (const landmarks of results.multiHandLandmarks) {
+            // 指尖索引: 4,8,12,16,20 (拇指尖到小指尖)
+            const indices = [4, 8, 12, 16, 20];
+            for (const idx of indices) {
+              const lm = landmarks[idx];
+              // 前摄像头镜像处理
+              let x = lm.x;
+              if (facingMode === 'user') {
+                x = 1.0 - x;
+              }
+              points.push({ x: x, y: lm.y });
+            }
+          }
+        }
+        fingertipPoints = points;
+      }
+      
+      // 将手指交互写入波动纹理 (capsule SDF 保证圆形)
+      function applyFingerInteraction(sourceTex, destFbo, destTex) {
+        if (fingertipPoints.length === 0) return;
+        
+        gl.bindFramebuffer(gl.FRAMEBUFFER, destFbo);
+        gl.viewport(0, 0, width, height);
+        
+        // 使用简单复制着色器并混合手指点
+        const copyVert = document.getElementById('quadVertexShader').textContent;
+        const copyFrag = `
+          precision highp float;
+          varying vec2 v_uv;
+          uniform sampler2D u_source;
+          uniform vec2 u_resolution;
+          uniform vec3 u_fingers[10];
+          uniform int u_fingerCount;
+          
+          void main() {
+            vec4 base = texture2D(u_source, v_uv);
+            float addition = 0.0;
+            float aspect = u_resolution.x / u_resolution.y;
+            
+            for (int i = 0; i < 10; i++) {
+              if (i >= u_fingerCount) break;
+              vec2 fingerPos = u_fingers[i].xy;
+              float radius = u_fingers[i].z;
+              
+              vec2 diff = v_uv - fingerPos;
+              diff.x *= aspect;
+              float dist = length(diff);
+              
+              // capsule SDF 近似为圆，保证圆形波纹
+              float sdf = dist - radius;
+              float influence = 1.0 - smoothstep(0.0, 0.025, sdf);
+              addition += influence * 0.8;
+            }
+            
+            float newVal = base.r + addition;
+            gl_FragColor = vec4(newVal, 0.0, 0.0, 1.0);
+          }
+        `;
+        
+        let fingerProgram;
+        try {
+          fingerProgram = createProgram(copyVert, copyFrag);
+        } catch(e) {
+          return;
+        }
+        
+        gl.useProgram(fingerProgram);
+        setQuadAttributes(fingerProgram);
+        gl.uniform1i(gl.getUniformLocation(fingerProgram, 'u_source'), 0);
+        gl.uniform2f(gl.getUniformLocation(fingerProgram, 'u_resolution'), width, height);
+        
+        const fingerData = new Float32Array(30);
+        const count = Math.min(fingertipPoints.length, 10);
+        for (let i = 0; i < count; i++) {
+          fingerData[i*3] = fingertipPoints[i].x;
+          fingerData[i*3+1] = fingertipPoints[i].y;
+          fingerData[i*3+2] = 0.04; // 触摸半径
+        }
+        gl.uniform3fv(gl.getUniformLocation(fingerProgram, 'u_fingers'), fingerData);
+        gl.uniform1i(gl.getUniformLocation(fingerProgram, 'u_fingerCount'), count);
+        
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, sourceTex);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        
+        gl.deleteProgram(fingerProgram);
+      }
+      
+      // --- 主循环 ---
+      let prevWaveTex = waveTexA;
+      let currWaveTex = waveTexB;
+      
+      function step() {
+        resizeCanvas();
+        if (!width || !height) return;
+        
+        updateCameraTexture();
+        
+        // 交换缓冲区
+        let sourceForFinger = currWaveTex;
+        
+        // 应用手指交互到当前纹理
+        applyFingerInteraction(currWaveTex, waveFboB, waveTexB);
+        // 交换以便传播使用
+        let temp = currWaveTex;
+        currWaveTex = waveTexB;
+        waveTexB = temp;
+        
+        // 波动方程传播 (currWaveTex -> waveTexA)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, waveFboA);
+        gl.viewport(0, 0, width, height);
+        gl.useProgram(waveProgram);
+        setQuadAttributes(waveProgram);
+        gl.uniform1i(gl.getUniformLocation(waveProgram, 'u_prevWave'), 0);
+        gl.uniform1i(gl.getUniformLocation(waveProgram, 'u_currWave'), 1);
+        gl.uniform2f(gl.getUniformLocation(waveProgram, 'u_resolution'), width, height);
+        gl.uniform1f(gl.getUniformLocation(waveProgram, 'u_dt'), 0.016);
+        gl.uniform1f(gl.getUniformLocation(waveProgram, 'u_attenuationNonlinear'), 0.98);
+        gl.uniform1f(gl.getUniformLocation(waveProgram, 'u_waveSpeed'), 0.45);
+        
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, prevWaveTex);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, currWaveTex);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        
+        // 更新前后缓冲区引用
+        let newCurr = waveTexA;
+        let newPrev = currWaveTex;
+        prevWaveTex = newPrev;
+        currWaveTex = newCurr;
+        
+        // 渲染到屏幕
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, width, height);
+        gl.useProgram(renderProgram);
+        setQuadAttributes(renderProgram);
+        gl.uniform1i(gl.getUniformLocation(renderProgram, 'u_cameraTexture'), 0);
+        gl.uniform1i(gl.getUniformLocation(renderProgram, 'u_waveHeight'), 1);
+        gl.uniform2f(gl.getUniformLocation(renderProgram, 'u_resolution'), width, height);
+        gl.uniform1f(gl.getUniformLocation(renderProgram, 'u_mode'), currentMode);
+        gl.uniform1f(gl.getUniformLocation(renderProgram, 'u_time'), performance.now() * 0.001);
+        
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, currWaveTex);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        
+        requestAnimationFrame(step);
+      }
+      
+      // --- UI 事件 ---
+      btnLiquid.addEventListener('click', () => {
+        currentMode = 0.0;
+        btnLiquid.classList.add('active');
+        btnCrystal.classList.remove('active');
+      });
+      btnCrystal.addEventListener('click', () => {
+        currentMode = 1.0;
+        btnCrystal.classList.add('active');
+        btnLiquid.classList.remove('active');
+      });
+      
+      cameraToggle.addEventListener('click', () => {
+        facingMode = facingMode === 'user' ? 'environment' : 'user';
+        setupCamera();
+      });
+      
+      // --- 启动流程 ---
+      async function start() {
+        resizeCanvas();
+        setupFBOs();
+        await setupCamera();
+        await initMediaPipe();
+        step();
+      }
+      
+      start().catch(err => showError(err.message));
+      
+      window.addEventListener('resize', () => {
+        resizeCanvas();
+        setupFBOs();
+      });
+    })();
+  </script>
+</body>
+</html>
